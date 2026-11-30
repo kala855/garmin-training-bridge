@@ -18,6 +18,7 @@ from mcp_types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAn
 
 from compact_report import build_compact_report
 from daily_report import TIMEZONE, calendar_date, collect_daily
+from daily_steps_and_calories import collect_steps_and_calories
 from intraday_heart_rate import (
     MAX_WINDOW_DATES, TIMESTAMP_PATTERN, HeartRateInputError, collect_heart_rates, select_window,
 )
@@ -107,6 +108,25 @@ HEART_RATE_TOOL = Tool(
     },
     annotations=TOOL.annotations,
 )
+STEPS_AND_CALORIES_TOOL = Tool(
+    name="get_daily_steps_and_calories",
+    description=(
+        "Read Garmin's total steps and daily total, active, and basal metabolic rate calories in kcal. "
+        "Includes workouts from the selected date and a separate workout calorie subtotal."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "date": {
+                **TOOL.input_schema["properties"]["date"],
+                "description": "Calendar date in YYYY-MM-DD. Defaults to today in Europe/Madrid.",
+            },
+        },
+        "additionalProperties": False,
+    },
+    output_schema={"type": "object"},
+    annotations=TOOL.annotations,
+)
 DEMO_TOOL = TOOL.model_copy(update={
     "description": (
         "Read a synthetic Garmin report from a local fixture. "
@@ -190,6 +210,15 @@ def get_intraday_heart_rate(
     api, reauth_message = load_report_session(token_directory)
     report = collect_heart_rates(api, window_start, window_end, days)
     check_report_authentication(report["day_statuses"].values(), reauth_message)
+    return report
+
+
+def get_daily_steps_and_calories(date: str | None = None, *, token_directory: Path | None = None) -> dict:
+    requested, _ = report_selection(date, activity_id=None)
+    api, reauth_message = load_report_session(token_directory)
+    report = collect_steps_and_calories(api, requested)
+    if not report["workouts"]:
+        check_report_authentication(report["section_statuses"].values(), reauth_message)
     return report
 
 
@@ -308,6 +337,7 @@ def create_live_http_app():
     tools = (
         (TOOL, partial(read_http_report, get_daily_training_report)),
         (HEART_RATE_TOOL, partial(read_http_report, get_intraday_heart_rate)),
+        (STEPS_AND_CALORIES_TOOL, partial(read_http_report, get_daily_steps_and_calories)),
     )
     return create_http_app(tools, scope=LIVE_SCOPE, resource_name="Garmin Connect", failure_message=REPORT_FAILURE,
                            config=config)

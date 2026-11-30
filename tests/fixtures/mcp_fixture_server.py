@@ -29,6 +29,7 @@ class MadridMidnight(datetime):
 def fixture_api(scenario):
     data = json.loads((FIXTURES / "garmin_daily.json").read_text())
     api = Mock(spec=Garmin)
+    api.garmin_connect_activities = "/activitylist-service/activities/search/activities"
     api.get_activities.return_value = data["activities"]
     api.get_sleep_data.side_effect = lambda date: data["sleep"] if date == DATE else None
     api.get_hrv_data.side_effect = lambda date: data["hrv"] if date == DATE else None

@@ -17,6 +17,12 @@ def text(value) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def activity_id(value) -> int | str | None:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return value
+    return value if type(value) is int and value >= 0 else None
+
+
 def pace(activity: dict, sport: str | None) -> dict | None:
     sport_words = set((sport or "").split("_"))
     if sport_words & {"run", "running", "walk", "walking", "hike", "hiking"}:
@@ -64,11 +70,8 @@ def workout_block(block: dict, sport: str | None) -> dict:
 def activity_summary(activity: dict) -> dict:
     sport = text(as_dict(activity.get("activityType")).get("typeKey"))
     blocks = activity.get("splitSummaries")
-    activity_id = activity.get("activityId")
-    if not (isinstance(activity_id, str) and activity_id.isascii() and activity_id.isdecimal()):
-        activity_id = activity_id if type(activity_id) is int and activity_id >= 0 else None
     return {
-        "activity_id": activity_id,
+        "activity_id": activity_id(activity.get("activityId")),
         "name": text(activity.get("activityName")),
         "sport": sport,
         "start_time_local": text(activity.get("startTimeLocal")),

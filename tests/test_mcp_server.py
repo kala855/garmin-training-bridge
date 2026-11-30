@@ -34,6 +34,7 @@ from demo_auth import DEMO_SCOPE, INVITED_SUBJECTS_ENV, DemoAuthConfigError
 
 TOOL = "get_daily_training_report"
 HEART_RATE = "get_intraday_heart_rate"
+STEPS_AND_CALORIES = "get_daily_steps_and_calories"
 HEART_RATE_TIME = "2026-11-25T10:00:00Z"
 HEART_RATE_MS = int(datetime.fromisoformat(HEART_RATE_TIME).timestamp() * 1000)
 RESOURCE_ORIGIN = "https://garmin-demo.example.test"
@@ -247,7 +248,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(metadata["authorization_servers"], [ISSUER])
                 self.assertEqual(metadata["resource"], RESOURCE)
                 self.assertEqual(metadata["scopes_supported"], [LIVE_SCOPE])
-                for tool_name in (TOOL, HEART_RATE):
+                for tool_name in (TOOL, HEART_RATE, STEPS_AND_CALORIES):
                     for name, (token, status) in cases.items():
                         with self.subTest(tool=tool_name, name=name):
                             response = await http.post("/mcp", headers={
@@ -289,9 +290,12 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             os.environ.pop(INVITED_SUBJECTS_ENV, None)
             app = mcp_server.create_live_http_app()
 
+        api = fixture_api("full")
+        api.get_stats.return_value = {"calendarDate": DATE, "totalSteps": 8402}
+        api.connectapi.return_value = []
         with (
             patch("urllib.request.OpenerDirector.open", side_effect=self.serve_jwks),
-            patch.object(mcp_server, "authenticated_client", return_value=fixture_api("full")) as authenticate,
+            patch.object(mcp_server, "authenticated_client", return_value=api) as authenticate,
             patch.object(mcp_server, "datetime", MadridMidnight),
         ):
             async with (
@@ -309,15 +313,22 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 self.assertEqual(denied.status_code, 401)
                 listed = await client.list_tools()
-                self.assertEqual([tool.name for tool in listed.tools], [TOOL, HEART_RATE])
+                self.assertEqual([tool.name for tool in listed.tools], [TOOL, HEART_RATE, STEPS_AND_CALORIES])
                 self.assertEqual(listed.tools[0].input_schema, mcp_server.TOOL.input_schema)
                 self.assertEqual(listed.tools[0].output_schema, mcp_server.TOOL.output_schema)
                 for tool in listed.tools:
                     self.assertTrue(tool.annotations.read_only_hint)
                     self.assertEqual(tool.meta["securitySchemes"], [{"type": "oauth2", "scopes": [LIVE_SCOPE]}])
+                invalid = await client.call_tool(STEPS_AND_CALORIES, {"date": "2026-02-30"})
+                self.assertTrue(invalid.is_error)
+                self.assertIn("valid calendar date", invalid.content[0].text)
                 authenticate.assert_not_called()
                 result = await client.call_tool(TOOL, {})
-            authenticate.assert_called_once_with(interactive=False)
+                authenticate.assert_called_once_with(interactive=False)
+                api.connectapi.assert_not_called()
+                steps_result = await client.call_tool(STEPS_AND_CALORIES, {})
+                self.assertEqual(authenticate.call_count, 2)
+                authenticate.assert_called_with(interactive=False)
 
         self.assertFalse(result.is_error)
         report = result.structured_content
@@ -326,11 +337,21 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["timezone"], "Europe/Madrid")
         self.assertEqual(report["summary"]["sleep"]["score_points"], 84)
         self.assertNotIn("laps", report)
+        api.get_activities.assert_called_once_with(start=0, limit=3)
+        api.get_stats.assert_called_once_with(DATE)
+        api.connectapi.assert_called_once_with(api.garmin_connect_activities, params={
+            "startDate": DATE, "endDate": DATE, "start": "0", "limit": "20",
+        })
+        self.assertFalse(steps_result.is_error)
+        self.assertEqual(steps_result.structured_content["data_source"], "garmin_connect")
+        self.assertEqual(steps_result.structured_content["requested_date"], DATE)
+        self.assertEqual(steps_result.structured_content["total_steps"], 8402)
 
     async def test_live_http_loads_separate_sessions_for_concurrent_accounts(self):
         owner_token, invited_token = "synthetic-private-owner-session", "synthetic-private-invited-session"
         activity_ids = {owner_token: ACTIVITY_ID, invited_token: 99}
         heart_rates = {owner_token: 70, invited_token: 84}
+        step_counts = {owner_token: 8402, invited_token: 3310}
         both_collecting = Barrier(2, timeout=3)
 
         def get_activities(api, *, start, limit):
@@ -341,6 +362,23 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             both_collecting.wait()
             return {"calendarDate": date, "heartRateValues": [[HEART_RATE_MS, heart_rates[api.client.di_token]]]}
 
+        def get_stats(api, date):
+            both_collecting.wait()
+            return {"calendarDate": date, "totalSteps": step_counts[api.client.di_token]}
+
+        def connectapi(api, path, *, params):
+            self.assertEqual(path, api.garmin_connect_activities)
+            self.assertEqual((params["startDate"], params["endDate"]), (DATE, DATE))
+            if params["start"] == "20":
+                return []
+            self.assertEqual(params["start"], "0")
+            return [{
+                "activityId": activity_ids[api.client.di_token],
+                "activityName": "Synthetic workout",
+                "startTimeLocal": f"{DATE} 08:00:00",
+                "calories": activity_ids[api.client.di_token],
+            }]
+
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.dict(os.environ, PILOT_ENV),
@@ -349,6 +387,8 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             patch.object(smoke_test.Garmin, "_load_profile_and_settings"),
             patch.object(smoke_test.Garmin, "get_activities", get_activities),
             patch.object(smoke_test.Garmin, "get_heart_rates", get_heart_rates),
+            patch.object(smoke_test.Garmin, "get_stats", get_stats),
+            patch.object(smoke_test.Garmin, "connectapi", connectapi),
             patch.object(smoke_test.Garmin, "get_sleep_data", return_value=None),
             patch.object(smoke_test.Garmin, "get_hrv_data", return_value=None),
         ):
@@ -375,9 +415,12 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                     owner_heart_rate, invited_heart_rate = await asyncio.gather(
                         call(OWNER, HEART_RATE), call(INVITED, HEART_RATE),
                     )
+                    owner_steps, invited_steps = await asyncio.gather(
+                        call(OWNER, STEPS_AND_CALORIES), call(INVITED, STEPS_AND_CALORIES),
+                    )
 
         self.assertCountEqual(
-            [call.args for call in restore.call_args_list], [(owner_directory,), (invited_directory,)] * 2,
+            [call.args for call in restore.call_args_list], [(owner_directory,), (invited_directory,)] * 3,
         )
         for result, expected in ((owner_result, ACTIVITY_ID), (invited_result, 99)):
             self.assertFalse(result.is_error)
@@ -391,8 +434,50 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["data_source"], "garmin_connect")
             self.assertEqual(report["samples"], [{"timestamp": HEART_RATE_TIME, "bpm": bpm}])
             self.assertNotIn("synthetic-private", result.model_dump_json())
+        for result, steps, activity in ((owner_steps, 8402, ACTIVITY_ID), (invited_steps, 3310, 99)):
+            self.assertFalse(result.is_error)
+            report = result.structured_content
+            self.assertEqual(report["total_steps"], steps)
+            self.assertEqual(report["workouts"], [{
+                "activity_id": activity, "name": "Synthetic workout", "calories_kcal": activity,
+            }])
+            self.assertEqual(report["workout_calorie_subtotal_kcal"], activity)
+            self.assertNotIn("synthetic-private", result.model_dump_json())
 
-    async def test_daily_and_heart_rate_share_one_live_session_lock(self):
+    async def test_live_steps_and_calories_keeps_workouts_after_page_auth_failure(self):
+        with patch.dict(os.environ, PILOT_ENV):
+            app = mcp_server.create_live_http_app()
+        api = fixture_api("full")
+        api.get_stats.side_effect = smoke_test.GarminConnectConnectionError("synthetic-private-stats-error")
+        api.connectapi.side_effect = [
+            [{
+                "activityId": ACTIVITY_ID,
+                "activityName": "Synthetic run",
+                "startTimeLocal": f"{DATE} 08:00:00",
+                "calories": 90,
+            }],
+            smoke_test.GarminConnectAuthenticationError("synthetic-private-page-error"),
+        ]
+        with (
+            patch("urllib.request.OpenerDirector.open", side_effect=self.serve_jwks),
+            patch.object(mcp_server, "authenticated_client", return_value=api),
+        ):
+            async with app.router.lifespan_context(app), self.live_client(app, OWNER) as client:
+                result = await client.call_tool(STEPS_AND_CALORIES, {"date": DATE})
+
+        self.assertFalse(result.is_error)
+        report = result.structured_content
+        self.assertEqual(report["workouts"], [{
+            "activity_id": ACTIVITY_ID, "name": "Synthetic run", "calories_kcal": 90,
+        }])
+        self.assertIsNone(report["workout_calorie_subtotal_kcal"])
+        self.assertEqual(report["section_statuses"], {
+            "stats": {"status": "failed", "error": "request_failed"},
+            "workouts": {"status": "failed", "error": "authentication_failed"},
+        })
+        self.assertNotIn("synthetic-private", result.model_dump_json())
+
+    async def test_live_tools_share_one_session_lock(self):
         loop = asyncio.get_running_loop()
         collecting_daily = asyncio.Event()
         waiting_for_session = asyncio.Event()
@@ -421,6 +506,8 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
 
         api.get_activities.side_effect = get_activities
         api.get_heart_rates.return_value = {"calendarDate": DATE, "heartRateValues": [[HEART_RATE_MS, 70]]}
+        api.get_stats.return_value = {"calendarDate": DATE, "totalSteps": 8402}
+        api.connectapi.return_value = []
         with patch.dict(os.environ, PILOT_ENV), patch.object(mcp_server.anyio, "Lock", ObservedLock):
             app = mcp_server.create_live_http_app()
 
@@ -432,6 +519,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 app.router.lifespan_context(app),
                 self.live_client(app, OWNER) as daily_client,
                 self.live_client(app, OWNER) as heart_rate_client,
+                self.live_client(app, OWNER) as steps_client,
                 asyncio.TaskGroup() as calls,
             ):
                 daily = calls.create_task(daily_client.call_tool(TOOL, {"date": DATE}))
@@ -439,14 +527,19 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(collecting_daily.wait(), timeout=3)
                     heart_rate = calls.create_task(heart_rate_client.call_tool(HEART_RATE, {"date": DATE}))
                     await asyncio.wait_for(waiting_for_session.wait(), timeout=3)
+                    waiting_for_session.clear()
+                    steps = calls.create_task(steps_client.call_tool(STEPS_AND_CALORIES, {"date": DATE}))
+                    await asyncio.wait_for(waiting_for_session.wait(), timeout=3)
                     authenticate.assert_called_once_with(interactive=False)
                     api.get_heart_rates.assert_not_called()
+                    api.get_stats.assert_not_called()
                 finally:
                     release_daily.set()
 
         self.assertFalse(daily.result().is_error)
         self.assertFalse(heart_rate.result().is_error)
-        self.assertEqual(authenticate.call_count, 2)
+        self.assertFalse(steps.result().is_error)
+        self.assertEqual(authenticate.call_count, 3)
 
     async def test_live_http_invitee_session_errors_never_read_owner_session(self):
         with (
@@ -488,6 +581,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(session="missing"):
                         await check_session_error()
                         await check_session_error(tool=HEART_RATE)
+                        await check_session_error(tool=STEPS_AND_CALORIES)
                         self.assertFalse(users_directory.exists())
                     users_directory.mkdir(mode=0o700)
                     with self.subTest(session="symlinked directory"):

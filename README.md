@@ -386,6 +386,40 @@ as a gap and use the actual UTC timestamps for sample spacing.
 window and `failed` with an error code for a Garmin request or response failure.
 Successful dates still contribute samples when another date fails.
 
+### Daily steps and calories
+
+Call the live HTTP tool `get_daily_steps_and_calories` with
+`{"date":"2026-11-25"}`. Use `{}` for today in `Europe/Madrid`.
+
+The tool returns Garmin's daily totals and includes only workouts whose
+recorded local start date matches the requested date. All calorie values
+are in kcal. An example response with synthetic measurements follows.
+
+```json
+{
+  "requested_date": "2026-11-25",
+  "timezone": "Europe/Madrid",
+  "total_steps": 8402,
+  "total_calories_kcal": 2160,
+  "active_calories_kcal": 630,
+  "bmr_calories_kcal": 1530,
+  "workouts": [
+    {"activity_id": 17, "name": "Synthetic run", "calories_kcal": 250.5}
+  ],
+  "workout_calorie_subtotal_kcal": 250.5,
+  "section_statuses": {"stats": {"status": "ok"}, "workouts": {"status": "ok"}},
+  "data_source": "garmin_connect"
+}
+```
+
+Missing measurements are `null`, and reported zeroes stay zero. An explicit
+empty page confirms the end of the workout list. A confirmed empty list has
+a subtotal of zero. A missing, malformed, or failed workout page leaves the
+subtotal `null` and keeps verified workouts and available daily totals.
+`section_statuses.workouts` reports the lookup status. Unverified activity
+dates and missing calories for matching workouts also leave the subtotal
+`null`.
+
 ### One-friend pilot
 
 Your friend adds the same HTTPS `/mcp` URL in ChatGPT and signs in on the hosted
