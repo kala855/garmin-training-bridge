@@ -1,10 +1,13 @@
 [project]
 name = "garmin-training-bridge"
 version = "0.1.0"
-description = "A read-only Garmin Connect authentication and activity smoke test"
+description = "Read-only Garmin Connect reports for the CLI and local MCP"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["garminconnect==0.3.20"]
+
+[project.optional-dependencies]
+mcp = ["mcp==2.3.0", "pyjwt[crypto]==2.15.1"]
 
 [tool.uv]
 package = false

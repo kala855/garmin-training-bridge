@@ -1,0 +1,25 @@
+[Unit]
+Description=Garmin Training Bridge live MCP server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=garmin-bridge
+Group=garmin-bridge
+WorkingDirectory=/opt/garmin-training-bridge/app
+EnvironmentFile=/etc/garmin-training-bridge/live.env
+Environment=GARMIN_BRIDGE_DATA_DIR=/var/lib/garmin-training-bridge
+StateDirectory=garmin-training-bridge
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/garmin-training-bridge/venv/bin/python scripts/mcp_server.py --live-http
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

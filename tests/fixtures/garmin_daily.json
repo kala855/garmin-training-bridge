@@ -1,0 +1,45 @@
+{
+  "activities": [
+    {
+      "activityId": 42,
+      "activityName": "Synthetic intervals",
+      "activityType": {"typeKey": "running"},
+      "startTimeLocal": "2026-11-24 09:00:00",
+      "duration": 1800,
+      "distance": 6000,
+      "averageHR": 140,
+      "hrTimeInZone_1": 40.5,
+      "hrTimeInZone_5": 0,
+      "ownerId": "synthetic-private-owner",
+      "deviceId": "synthetic-private-device",
+      "splitSummaries": [
+        {"splitType": "INTERVAL_ACTIVE", "noOfSplits": 3, "duration": 900, "distance": 3000}
+      ]
+    }
+  ],
+  "sleep": {
+    "dailySleepDTO": {
+      "calendarDate": "2026-11-25",
+      "sleepTimeSeconds": 27000,
+      "sleepScores": {"overall": {"value": 84}},
+      "deepSleepSeconds": 5100,
+      "awakeSleepSeconds": 0
+    },
+    "sleepLevels": [{"id": "synthetic-private-sleep-series"}]
+  },
+  "hrv": {
+    "hrvSummary": {
+      "calendarDate": "2026-11-25",
+      "lastNightAvg": 56,
+      "weeklyAvg": 50,
+      "status": "BALANCED"
+    },
+    "hrvReadings": [{"id": "synthetic-private-hrv-series"}]
+  },
+  "laps": {
+    "lapDTOs": [
+      {"lapIndex": 1, "duration": 300, "distance": 1000, "route": "synthetic-private-route"},
+      {"lapIndex": 2, "duration": 310, "distance": 1000}
+    ]
+  }
+}

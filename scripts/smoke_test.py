@@ -11,6 +11,7 @@ import sys
 import tempfile
 import warnings
 from getpass import GetPassWarning, getpass
+from hashlib import sha256
 from pathlib import Path
 
 from garminconnect import (
@@ -22,23 +23,57 @@ from garminconnect import (
 from garminconnect.client import sso
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-TOKEN_DIRECTORY = Path.home() / ".garmin-training-bridge"
+if data_directory := os.getenv("GARMIN_BRIDGE_DATA_DIR"):
+    TOKEN_DIRECTORY = Path(data_directory) / "garmin"
+else:
+    TOKEN_DIRECTORY = Path.home() / ".garmin-training-bridge"
 OUTPUT_FILE = PROJECT_ROOT / "output" / "latest_activities.json"
+GARMIN_ERRORS = (
+    GarminConnectAuthenticationError,
+    GarminConnectConnectionError,
+    GarminConnectTooManyRequestsError,
+)
 
 
 class SmokeTestError(Exception):
     """An error with a message safe to show in the terminal."""
 
 
-def secure_token_directory() -> None:
+def invited_token_directory(subject: str) -> Path:
+    account = sha256(subject.encode("utf-8")).hexdigest()
+    return Path(os.environ.get("GARMIN_BRIDGE_DATA_DIR", "")) / "garmin-users" / account
+
+
+def validate_invited_token_store(token_directory: Path) -> None:
+    """Require a provisioned private store before calling the saved-session loader."""
+    if not token_directory.is_absolute():
+        raise SmokeTestError("Set GARMIN_BRIDGE_DATA_DIR to an absolute path.")
+    owner = os.geteuid()
+    users_directory = token_directory.parent
+    for directory in (users_directory.parent, users_directory, token_directory):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or stat.S_IMODE(info.st_mode) != 0o700:
+            raise SmokeTestError("Expected private, service-owned Garmin session directories.")
+
+    info = (token_directory / "garmin_tokens.json").lstat()
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+    ):
+        raise SmokeTestError("Expected a private, service-owned Garmin session file.")
+
+
+def secure_token_directory(token_directory: Path) -> None:
     """Enforce owner-only POSIX permissions before any tokens are read."""
-    if TOKEN_DIRECTORY.is_symlink():
+    if not token_directory.is_absolute():
+        raise SmokeTestError("Set GARMIN_BRIDGE_DATA_DIR to an absolute path.")
+    if token_directory.is_symlink():
         raise SmokeTestError("The token directory must not be a symbolic link.")
-    TOKEN_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
-    if TOKEN_DIRECTORY.stat().st_uid != os.getuid():
+    token_directory.mkdir(mode=0o700, exist_ok=True)
+    if token_directory.stat().st_uid != os.getuid():
         raise SmokeTestError("The token directory must be owned by your user.")
-    TOKEN_DIRECTORY.chmod(0o700)
-    for path in TOKEN_DIRECTORY.iterdir():
+    token_directory.chmod(0o700)
+    for path in token_directory.iterdir():
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise SmokeTestError("The token directory must contain only your regular files.")
@@ -84,10 +119,16 @@ def check_restore_error(error: Exception) -> None:
         error = error.__cause__ or error.__context__
 
 
-def authenticate() -> Garmin:
+def restore_saved_session(token_directory: Path) -> Garmin:
+    """Restore the token store without credentials or terminal input."""
     api = new_client()
+    api.login(str(token_directory))
+    return api
+
+
+def authenticate(token_directory: Path) -> Garmin:
     try:
-        api.login(str(TOKEN_DIRECTORY))
+        api = restore_saved_session(token_directory)
     except GarminConnectAuthenticationError as error:
         check_restore_error(error)
         print("No usable saved session; local login is required.")
@@ -108,11 +149,50 @@ def authenticate() -> Garmin:
     )
     del password
     try:
-        api.login(str(TOKEN_DIRECTORY))
+        api.login(str(token_directory))
     finally:
         api.password = None
     print("Authenticated using local credentials.")
     return api
+
+
+def authenticated_client(*, interactive: bool = True, token_directory: Path | None = None) -> Garmin:
+    token_directory = TOKEN_DIRECTORY if token_directory is None else token_directory
+    secure_token_directory(token_directory)
+    api = authenticate(token_directory) if interactive else restore_saved_session(token_directory)
+    # login() suppresses save failures; explicitly persist so failures are visible.
+    api.client.dump(str(token_directory))
+    secure_token_directory(token_directory)
+    return api
+
+
+def garmin_error(error: Exception) -> tuple[str, str]:
+    try:
+        check_restore_error(error)
+    except GarminConnectTooManyRequestsError:
+        return "rate_limited", "Garmin rate limited or blocked access (HTTP 429/427). Wait before running again."
+    except GarminConnectConnectionError:
+        return "request_failed", "Could not connect to Garmin. Check your network and Garmin service status before retrying."
+    return "authentication_failed", "Authentication failed. Check credentials/MFA and Garmin account status before retrying."
+
+
+def save_json(path: Path, data) -> None:
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if path.is_symlink():
+        raise SmokeTestError("The output file must not be a symbolic link.")
+    if path.exists():
+        path.chmod(0o600)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False,
+    ) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(data, output, indent=2)
+            output.write("\n")
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def text(value) -> str:
@@ -169,50 +249,20 @@ def main() -> int:
         return 1
     os.umask(0o077)
     try:
-        secure_token_directory()
-        api = authenticate()
-        # login() suppresses save failures; explicitly persist so failures are visible.
-        api.client.dump(str(TOKEN_DIRECTORY))
-        secure_token_directory()
+        api = authenticated_client()
         activities = api.get_activities(start=0, limit=args.limit)
         if not isinstance(activities, list) or any(not isinstance(a, dict) for a in activities):
             raise SmokeTestError("Garmin returned an unexpected activity response; no output saved.")
         # Requests are read-only; retain the original returned objects and their order.
-        OUTPUT_FILE.parent.mkdir(mode=0o700, exist_ok=True)
-        if OUTPUT_FILE.is_symlink():
-            raise SmokeTestError("The output file must not be a symbolic link.")
-        if OUTPUT_FILE.exists():
-            OUTPUT_FILE.chmod(0o600)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=OUTPUT_FILE.parent, delete=False,
-        ) as output:
-            temporary = Path(output.name)
-            try:
-                json.dump(activities, output, indent=2)
-                output.write("\n")
-                output.close()
-                temporary.replace(OUTPUT_FILE)
-            finally:
-                temporary.unlink(missing_ok=True)
+        save_json(OUTPUT_FILE, activities)
         for activity in activities:
             print(summary(activity))
         print(f"Saved {len(activities)} activities to {OUTPUT_FILE}")
         if not activities:
             print("Garmin returned no activities for this account.")
         return 0
-    except (
-        GarminConnectAuthenticationError,
-        GarminConnectConnectionError,
-        GarminConnectTooManyRequestsError,
-    ) as error:
-        try:
-            check_restore_error(error)
-        except GarminConnectTooManyRequestsError:
-            message = "Garmin rate limited or blocked access (HTTP 429/427). Wait before running again."
-        except GarminConnectConnectionError:
-            message = "Could not connect to Garmin. Check your network and Garmin service status before retrying."
-        else:
-            message = "Authentication failed. Check credentials/MFA and Garmin account status before retrying."
+    except GARMIN_ERRORS as error:
+        _, message = garmin_error(error)
     except (GetPassWarning, EOFError):
         message = "Secure credential input is unavailable. Run in your local interactive terminal."
     except KeyboardInterrupt:
