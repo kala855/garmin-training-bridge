@@ -22,6 +22,7 @@ from daily_steps_and_calories import collect_steps_and_calories
 from intraday_heart_rate import (
     MAX_WINDOW_DATES, TIMESTAMP_PATTERN, HeartRateInputError, collect_heart_rates, select_window,
 )
+from scheduled_workouts import collect_scheduled_workouts
 from smoke_test import (
     GARMIN_ERRORS, SmokeTestError, authenticated_client, garmin_error, invited_token_directory,
     validate_invited_token_store,
@@ -106,6 +107,20 @@ HEART_RATE_TOOL = Tool(
         },
         "required": ["samples"],
     },
+    annotations=TOOL.annotations,
+)
+SCHEDULED_WORKOUTS_TOOL = Tool(
+    name="get_scheduled_workouts",
+    description=(
+        "Read scheduled workouts, including Garmin Coach and adaptive-plan workouts Garmin has published "
+        "for the selected date. Includes available workout estimates, intervals, pace and heart-rate targets."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {"date": HEART_RATE_TOOL.input_schema["properties"]["date"]},
+        "additionalProperties": False,
+    },
+    output_schema={"type": "object"},
     annotations=TOOL.annotations,
 )
 STEPS_AND_CALORIES_TOOL = Tool(
@@ -210,6 +225,15 @@ def get_intraday_heart_rate(
     api, reauth_message = load_report_session(token_directory)
     report = collect_heart_rates(api, window_start, window_end, days)
     check_report_authentication(report["day_statuses"].values(), reauth_message)
+    return report
+
+
+def get_scheduled_workouts(date: str | None = None, *, token_directory: Path | None = None) -> dict:
+    requested, _ = report_selection(date, activity_id=None)
+    api, reauth_message = load_report_session(token_directory)
+    report = collect_scheduled_workouts(api, requested)
+    if not report["workouts"]:
+        check_report_authentication((report,), reauth_message)
     return report
 
 
@@ -337,6 +361,7 @@ def create_live_http_app():
     tools = (
         (TOOL, partial(read_http_report, get_daily_training_report)),
         (HEART_RATE_TOOL, partial(read_http_report, get_intraday_heart_rate)),
+        (SCHEDULED_WORKOUTS_TOOL, partial(read_http_report, get_scheduled_workouts)),
         (STEPS_AND_CALORIES_TOOL, partial(read_http_report, get_daily_steps_and_calories)),
     )
     return create_http_app(tools, scope=LIVE_SCOPE, resource_name="Garmin Connect", failure_message=REPORT_FAILURE,

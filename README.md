@@ -392,6 +392,32 @@ as a gap and use the actual UTC timestamps for sample spacing.
 window and `failed` with an error code for a Garmin request or response failure.
 Successful dates still contribute samples when another date fails.
 
+### Scheduled workouts and Garmin Coach
+
+Call `get_scheduled_workouts` on the live HTTP server with `{}` for today in
+`Europe/Madrid`, or supply a past or future date such as `{"date":"2026-12-10"}`.
+The tool reads the signed-in user's schedule and published Coach recommendations
+with `read:training-report`. Future workouts can change as the plan adapts.
+[Upstream workout schedule API](https://github.com/cyberjunky/python-garminconnect/blob/82bc11073b597d20f8b080b7aeaac8d4cef4fc3e/docs/API_ENDPOINTS.md#workouts-and-schedule-workout-service) ·
+[Upstream GraphQL operations](https://github.com/cyberjunky/python-garminconnect/blob/82bc11073b597d20f8b080b7aeaac8d4cef4fc3e/docs/graphql_operations.md#query-texts) ·
+[Garmin Coach workout fields](https://github.com/DynamicsNinja/garminconnect-js/blob/main/docs/api/workouts.md#getscheduledworkoutsummaries)
+
+Each workout includes its name and sport, Garmin's estimated duration in
+seconds and distance in metres, and its intervals when available. Repeat
+groups keep their repetition count and child intervals. Interval pace ranges
+use seconds per kilometre. Heart-rate targets include a BPM range or Garmin
+zone when supplied. Coach sessions include their recommendation text when
+Garmin supplies it. A published Coach rest day appears with type `rest` and
+an empty interval list. Missing values are `null`.
+
+`ok` means Garmin returned workouts with details. `unavailable` means Garmin
+returned no scheduled workouts for that date, which can include a day for
+which the plan has yet to publish recommendations. `partial` preserves
+available workout summaries when details or other entries could not be read.
+Each workout has a `details_status`. `failed` includes a safe error code for
+schedule request or response errors. An expired session returns a
+reauthentication message.
+
 ### Daily steps and calories
 
 Call the live HTTP tool `get_daily_steps_and_calories` with
