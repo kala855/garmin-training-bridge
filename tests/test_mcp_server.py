@@ -34,6 +34,7 @@ from demo_auth import DEMO_SCOPE, INVITED_SUBJECTS_ENV, DemoAuthConfigError
 
 TOOL = "get_daily_training_report"
 HEART_RATE = "get_intraday_heart_rate"
+SCHEDULED_WORKOUTS = "get_scheduled_workouts"
 STEPS_AND_CALORIES = "get_daily_steps_and_calories"
 HEART_RATE_TIME = "2026-11-25T10:00:00Z"
 HEART_RATE_MS = int(datetime.fromisoformat(HEART_RATE_TIME).timestamp() * 1000)
@@ -248,7 +249,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(metadata["authorization_servers"], [ISSUER])
                 self.assertEqual(metadata["resource"], RESOURCE)
                 self.assertEqual(metadata["scopes_supported"], [LIVE_SCOPE])
-                for tool_name in (TOOL, HEART_RATE, STEPS_AND_CALORIES):
+                for tool_name in (TOOL, HEART_RATE, SCHEDULED_WORKOUTS, STEPS_AND_CALORIES):
                     for name, (token, status) in cases.items():
                         with self.subTest(tool=tool_name, name=name):
                             response = await http.post("/mcp", headers={
@@ -291,6 +292,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             app = mcp_server.create_live_http_app()
 
         api = fixture_api("full")
+        api.get_scheduled_workouts_by_period.return_value = []
         api.get_stats.return_value = {"calendarDate": DATE, "totalSteps": 8402}
         api.connectapi.return_value = []
         with (
@@ -313,7 +315,9 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 self.assertEqual(denied.status_code, 401)
                 listed = await client.list_tools()
-                self.assertEqual([tool.name for tool in listed.tools], [TOOL, HEART_RATE, STEPS_AND_CALORIES])
+                self.assertEqual([tool.name for tool in listed.tools], [
+                    TOOL, HEART_RATE, SCHEDULED_WORKOUTS, STEPS_AND_CALORIES,
+                ])
                 self.assertEqual(listed.tools[0].input_schema, mcp_server.TOOL.input_schema)
                 self.assertEqual(listed.tools[0].output_schema, mcp_server.TOOL.output_schema)
                 for tool in listed.tools:
@@ -329,6 +333,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 steps_result = await client.call_tool(STEPS_AND_CALORIES, {})
                 self.assertEqual(authenticate.call_count, 2)
                 authenticate.assert_called_with(interactive=False)
+                scheduled = await client.call_tool(SCHEDULED_WORKOUTS, {})
 
         self.assertFalse(result.is_error)
         report = result.structured_content
@@ -346,6 +351,12 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(steps_result.structured_content["data_source"], "garmin_connect")
         self.assertEqual(steps_result.structured_content["requested_date"], DATE)
         self.assertEqual(steps_result.structured_content["total_steps"], 8402)
+        self.assertFalse(scheduled.is_error)
+        self.assertEqual(scheduled.structured_content, {
+            "requested_date": DATE, "timezone": "Europe/Madrid", "data_source": "garmin_connect",
+            "workouts": [], "status": "unavailable",
+        })
+        api.get_scheduled_workouts_by_period.assert_called_once_with(DATE, DATE)
 
     async def test_live_http_loads_separate_sessions_for_concurrent_accounts(self):
         owner_token, invited_token = "synthetic-private-owner-session", "synthetic-private-invited-session"
@@ -365,6 +376,12 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
         def get_stats(api, date):
             both_collecting.wait()
             return {"calendarDate": date, "totalSteps": step_counts[api.client.di_token]}
+
+        def get_scheduled_workouts_by_period(api, start, end):
+            self.assertEqual(start, end)
+            both_collecting.wait()
+            workout_id = activity_ids[api.client.di_token]
+            return [{"calendarDate": start, "workout": {"workoutId": workout_id, "workoutSegments": []}}]
 
         def connectapi(api, path, *, params):
             self.assertEqual(path, api.garmin_connect_activities)
@@ -388,6 +405,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             patch.object(smoke_test.Garmin, "get_activities", get_activities),
             patch.object(smoke_test.Garmin, "get_heart_rates", get_heart_rates),
             patch.object(smoke_test.Garmin, "get_stats", get_stats),
+            patch.object(smoke_test.Garmin, "get_scheduled_workouts_by_period", get_scheduled_workouts_by_period),
             patch.object(smoke_test.Garmin, "connectapi", connectapi),
             patch.object(smoke_test.Garmin, "get_sleep_data", return_value=None),
             patch.object(smoke_test.Garmin, "get_hrv_data", return_value=None),
@@ -418,9 +436,12 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                     owner_steps, invited_steps = await asyncio.gather(
                         call(OWNER, STEPS_AND_CALORIES), call(INVITED, STEPS_AND_CALORIES),
                     )
+                    owner_scheduled, invited_scheduled = await asyncio.gather(
+                        call(OWNER, SCHEDULED_WORKOUTS), call(INVITED, SCHEDULED_WORKOUTS),
+                    )
 
         self.assertCountEqual(
-            [call.args for call in restore.call_args_list], [(owner_directory,), (invited_directory,)] * 3,
+            [call.args for call in restore.call_args_list], [(owner_directory,), (invited_directory,)] * 4,
         )
         for result, expected in ((owner_result, ACTIVITY_ID), (invited_result, 99)):
             self.assertFalse(result.is_error)
@@ -442,6 +463,10 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 "activity_id": activity, "name": "Synthetic workout", "calories_kcal": activity,
             }])
             self.assertEqual(report["workout_calorie_subtotal_kcal"], activity)
+            self.assertNotIn("synthetic-private", result.model_dump_json())
+        for result, workout_id in ((owner_scheduled, ACTIVITY_ID), (invited_scheduled, 99)):
+            self.assertFalse(result.is_error)
+            self.assertEqual([workout["workout_id"] for workout in result.structured_content["workouts"]], [workout_id])
             self.assertNotIn("synthetic-private", result.model_dump_json())
 
     async def test_live_steps_and_calories_keeps_workouts_after_page_auth_failure(self):
@@ -658,11 +683,17 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             async with app.router.lifespan_context(app), self.live_client(app, INVITED) as client:
                 result = await client.call_tool(TOOL, {"date": DATE, "account": OWNER})
                 heart_rate = await client.call_tool(HEART_RATE, {"date": DATE, "account": OWNER})
+                scheduled = await client.call_tool(SCHEDULED_WORKOUTS, {"date": DATE, "account": OWNER})
+                bad_date = await client.call_tool(SCHEDULED_WORKOUTS, {"date": "2026-02-30"})
             authenticate.assert_not_called()
         self.assertTrue(result.is_error)
         self.assertEqual(result.content[0].text, "Only date and activity_id arguments are supported.")
         self.assertTrue(heart_rate.is_error)
         self.assertEqual(heart_rate.content[0].text, "Only date, start and end arguments are supported.")
+        self.assertTrue(scheduled.is_error)
+        self.assertEqual(scheduled.content[0].text, "Only date arguments are supported.")
+        self.assertTrue(bad_date.is_error)
+        self.assertIn("valid calendar date", bad_date.content[0].text)
 
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):
