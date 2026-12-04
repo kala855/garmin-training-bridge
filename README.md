@@ -6,6 +6,12 @@ export, and a local MCP tool for activities, sleep, and heart rate variability
 The upstream `python-garminconnect` clone is only a reference; this application
 installs its own released dependency from PyPI.
 
+## Acknowledgements
+
+This bridge uses [python-garminconnect](https://github.com/cyberjunky/python-garminconnect)
+to connect to Garmin Connect. Thanks to the project's maintainers and
+contributors for building and maintaining the library.
+
 ## Setup (Linux/macOS, Python 3.12+ and uv)
 
 From the existing upstream clone:
