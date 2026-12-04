@@ -1,7 +1,7 @@
 [project]
 name = "garmin-training-bridge"
 version = "0.1.0"
-description = "Read-only Garmin Connect reports for the CLI and local MCP"
+description = "Garmin Connect training reports and live MCP workout delivery"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["garminconnect==0.3.20"]

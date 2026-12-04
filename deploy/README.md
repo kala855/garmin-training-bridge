@@ -17,6 +17,10 @@ Parameter Compatibility Profile in the tenant. Grant the ChatGPT client
 URL with its trailing slash. [Auth0 tenant setup](../README.md#auth0-setup) ·
 [Live client and scope setup](../README.md#live-garmin-connect-over-http)
 
+To enable workout uploads and device sends, grant `write:workouts` to the
+approved clients and users following the
+[workout permission setup](../README.md#send-a-running-workout-to-a-paired-device).
+
 ## Install the files and configure the VPS
 
 From the repository root on your workstation, replace the example IP with the
@@ -311,7 +315,7 @@ GARMIN_HOST='garmin.example.com'
 AUTH0_ISSUER='https://your-tenant.eu.auth0.com/'
 curl -fsS "https://$GARMIN_HOST/.well-known/oauth-protected-resource/mcp" |
     jq -e --arg resource "https://$GARMIN_HOST/mcp" --arg issuer "$AUTH0_ISSUER" \
-        '.resource == $resource and .authorization_servers == [$issuer] and .scopes_supported == ["read:training-report"]'
+        '.resource == $resource and .authorization_servers == [$issuer] and .scopes_supported == ["read:training-report", "write:workouts"]'
 curl -sS -D - -o /dev/null \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "https://$GARMIN_HOST/mcp"
@@ -321,6 +325,11 @@ For the authenticated check, connect ChatGPT to the HTTPS `/mcp` URL, sign in
 as the Auth0 owner, and call `get_daily_training_report` with `{}`. Check that
 the result contains `data_source: garmin_connect`. Repeat after a service
 restart to verify the migrated session persists. [Live client setup](../README.md#live-garmin-connect-over-http)
+
+For workout delivery, use a test workout and an authorized user with both live
+scopes. Verify the saved workout and interval targets in Garmin Connect, then
+sync the selected watch and check its Workout Library. Use a read-only token
+to verify that the same tool call returns an authorization error.
 
 For updates, repeat the source copy and rerun `deploy.sh` on the VPS. If the
 unit changed, reinstall it and run `systemctl daemon-reload` before deploying.
