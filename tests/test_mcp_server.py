@@ -51,6 +51,7 @@ AUTH_ENV = {
 PILOT_ENV = AUTH_ENV | {INVITED_SUBJECTS_ENV: json.dumps([INVITED])}
 METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
 LIVE_SCOPE = "read:training-report"
+EMPTY_COACH_SCHEDULE = {"data": {"workoutScheduleSummariesScalar": []}}
 
 
 def write_session(path, token):
@@ -293,6 +294,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
 
         api = fixture_api("full")
         api.get_scheduled_workouts_by_period.return_value = []
+        api.query_garmin_graphql.return_value = EMPTY_COACH_SCHEDULE
         api.get_stats.return_value = {"calendarDate": DATE, "totalSteps": 8402}
         api.connectapi.return_value = []
         with (
@@ -406,6 +408,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             patch.object(smoke_test.Garmin, "get_heart_rates", get_heart_rates),
             patch.object(smoke_test.Garmin, "get_stats", get_stats),
             patch.object(smoke_test.Garmin, "get_scheduled_workouts_by_period", get_scheduled_workouts_by_period),
+            patch.object(smoke_test.Garmin, "query_garmin_graphql", return_value=EMPTY_COACH_SCHEDULE),
             patch.object(smoke_test.Garmin, "connectapi", connectapi),
             patch.object(smoke_test.Garmin, "get_sleep_data", return_value=None),
             patch.object(smoke_test.Garmin, "get_hrv_data", return_value=None),

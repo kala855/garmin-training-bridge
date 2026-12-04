@@ -1,12 +1,16 @@
 """Read and summarize Garmin's dated workout schedule, including Coach sessions."""
 
+import re
 from argparse import ArgumentTypeError
 
 from garminconnect import GarminConnectNotFoundError
+from requests.exceptions import RequestException
 
 from compact_report import as_dict, number, text
 from daily_report import TIMEZONE, calendar_date, positive_activity_id
 from smoke_test import GARMIN_ERRORS, garmin_error
+
+ADAPTIVE_WORKOUT_UUID = re.compile(r"[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}", re.IGNORECASE | re.ASCII)
 
 
 def numeric_id(value: object) -> int | None:
@@ -14,6 +18,44 @@ def numeric_id(value: object) -> int | None:
         return positive_activity_id(str(value))
     except ArgumentTypeError:
         return None
+
+
+def adaptive_workout_uuid(workout: dict) -> str | None:
+    value = text(workout.get("workoutUuid"))
+    return value if value and ADAPTIVE_WORKOUT_UUID.fullmatch(value) else None
+
+
+def read_coach_schedule(api, requested_date: str) -> tuple[list[dict], str | None]:
+    # The query is fixed. Only a validated ISO date is interpolated.
+    day = calendar_date(requested_date).isoformat()
+    field = "workoutScheduleSummariesScalar"
+    try:
+        response = api.query_garmin_graphql({"query": f'query{{{field}(startDate:"{day}", endDate:"{day}")}}'})
+    except GARMIN_ERRORS as error:
+        code, _ = garmin_error(error)
+        return [], code
+    except ValueError:
+        return [], "unexpected_response"
+    except RequestException:
+        return [], "request_failed"
+
+    response = as_dict(response)
+    data = as_dict(response.get("data"))
+    if response.get("errors") or field not in data:
+        return [], "unexpected_response"
+    summaries = data[field]
+    if summaries is None:
+        return [], None
+    if not isinstance(summaries, list):
+        return [], "unexpected_response"
+    rows = []
+    error = None
+    for row in summaries:
+        if not isinstance(row, dict):
+            error = "unexpected_response"
+        elif row.get("fbtAdaptivePlanId") is not None or adaptive_workout_uuid(row):
+            rows.append(row | {"calendarDate": row.get("scheduleDate")})
+    return rows, error
 
 
 def step_targets(step: dict, sport: str | None) -> tuple[dict | None, dict | None]:
@@ -75,12 +117,15 @@ def read_details(api, row: dict, workout: dict, blocked: str | None) -> tuple[di
         return workout, {"status": "ok"}
     schedule_id = numeric_id(row.get("workoutScheduleId"))
     workout_id = numeric_id(workout.get("workoutId"))
-    if not (schedule_id or workout_id):
+    workout_uuid = adaptive_workout_uuid(workout)
+    if not (schedule_id or workout_id or workout_uuid):
         return workout, {"status": "unavailable"}
     if blocked:
         return workout, {"status": "skipped", "error": blocked}
     try:
-        if schedule_id:
+        if workout_uuid:
+            detail = api.connectapi(f"{api.garmin_workouts}/fbt-adaptive/{workout_uuid}")
+        elif schedule_id:
             scheduled = api.get_scheduled_workout_by_id(schedule_id)
             if scheduled is not None and not isinstance(scheduled, dict):
                 return workout, {"status": "failed", "error": "unexpected_response"}
@@ -107,10 +152,15 @@ def read_details(api, row: dict, workout: dict, blocked: str | None) -> tuple[di
 
 def summarize_workout(api, row: dict, blocked: str | None) -> dict:
     workout = row | as_dict(row.get("workout"))
-    workout, details_status = read_details(api, row, workout, blocked)
-    sport = text(as_dict(workout.get("sportType")).get("sportTypeKey"))
     intervals = None
-    if details_status["status"] == "ok":
+    rest_day = row.get("isRestDay") is True
+    if rest_day:
+        intervals = []
+        details_status = {"status": "ok"}
+    else:
+        workout, details_status = read_details(api, row, workout, blocked)
+    sport = text(as_dict(workout.get("sportType")).get("sportTypeKey")) or text(row.get("workoutType"))
+    if not rest_day and details_status["status"] == "ok":
         try:
             segments = workout["workoutSegments"]
             if not isinstance(segments, list):
@@ -126,8 +176,11 @@ def summarize_workout(api, row: dict, blocked: str | None) -> dict:
     return {
         "schedule_id": numeric_id(row.get("workoutScheduleId")),
         "workout_id": numeric_id(workout.get("workoutId")),
+        "workout_uuid": adaptive_workout_uuid(workout),
         "name": text(row.get("newName")) or text(workout.get("workoutName")),
-        "workout_type": sport,
+        "workout_type": "rest" if rest_day else sport,
+        "coach_recommendation": text(row.get("workoutPhrase")),
+        "coach_plan_id": numeric_id(row.get("fbtAdaptivePlanId")),
         "adaptive_plan_type_id": number(row.get("atpPlanTypeId")),
         "duration_seconds": number(workout.get("estimatedDurationInSecs")),
         "distance_m": number(workout.get("estimatedDistanceInMeters")),
@@ -144,29 +197,35 @@ def collect_scheduled_workouts(api, requested_date: str) -> dict:
     except GARMIN_ERRORS as error:
         code, _ = garmin_error(error)
         return report | {"status": "failed", "error": code}
-    if rows is None:
-        return report | {"status": "unavailable"}
-    if not isinstance(rows, list):
+    if rows is not None and not isinstance(rows, list):
         return report | {"status": "failed", "error": "unexpected_response"}
 
-    malformed = False
-    blocked = None
-    for row in rows:
+    coach_rows, schedule_error = read_coach_schedule(api, requested_date)
+    blocked = schedule_error if schedule_error in ("authentication_failed", "rate_limited") else None
+    seen_uuids = set()
+    # Coach summaries supply the recommendation text and the UUID used for its detail.
+    for row in [*coach_rows, *(rows or [])]:
         day = text(as_dict(row).get("calendarDate"))
         try:
             calendar_date(day or "")
         except ArgumentTypeError:
-            malformed = True
+            schedule_error = schedule_error or "unexpected_response"
             continue
         if day != requested_date:
             continue
+        workout_uuid = adaptive_workout_uuid(as_dict(row.get("workout"))) or adaptive_workout_uuid(row)
+        if workout_uuid:
+            key = workout_uuid.replace("-", "").lower()
+            if key in seen_uuids:
+                continue
+            seen_uuids.add(key)
         workout = summarize_workout(api, row, blocked)
         workouts.append(workout)
         code = workout["details_status"].get("error")
         if code in ("authentication_failed", "rate_limited"):
             blocked = code
-    if malformed:
-        return report | {"status": "partial" if workouts else "failed", "error": "unexpected_response"}
+    if schedule_error:
+        return report | {"status": "partial" if workouts else "failed", "error": schedule_error}
     if not workouts:
         return report | {"status": "unavailable"}
     status = "ok" if all(workout["details_status"]["status"] == "ok" for workout in workouts) else "partial"

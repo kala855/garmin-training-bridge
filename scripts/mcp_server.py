@@ -232,7 +232,8 @@ def get_scheduled_workouts(date: str | None = None, *, token_directory: Path | N
     requested, _ = report_selection(date, activity_id=None)
     api, reauth_message = load_report_session(token_directory)
     report = collect_scheduled_workouts(api, requested)
-    check_report_authentication((report,), reauth_message)
+    if not report["workouts"]:
+        check_report_authentication((report,), reauth_message)
     return report
 
 

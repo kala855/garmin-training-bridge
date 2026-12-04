@@ -13,6 +13,8 @@ from garminconnect import Garmin, GarminConnectConnectionError, GarminConnectToo
 from scheduled_workouts import collect_scheduled_workouts
 
 DATE = "2030-01-03"
+COACH_UUID = "87e67652-b591-46b4-9a7a-f1357419bc3e"
+SUMMARY_FIELD = "workoutScheduleSummariesScalar"
 RUN = {
     "workoutId": 52,
     "workoutName": "Threshold run",
@@ -50,6 +52,8 @@ class ScheduledWorkoutsTests(unittest.TestCase):
     def setUp(self):
         self.api = Garmin(retry_attempts=0)
         self.request = self.enterContext(patch.object(self.api, "connectapi"))
+        self.gateway = self.enterContext(patch.object(self.api.client, "post"))
+        self.gateway.return_value.json.return_value = {"data": {SUMMARY_FIELD: []}}
 
     def test_reads_adaptive_workouts_for_one_future_date_and_preserves_repeat_groups(self):
         self.request.return_value = [SCHEDULED, SCHEDULED | {"calendarDate": "2030-01-04"}]
@@ -63,8 +67,11 @@ class ScheduledWorkoutsTests(unittest.TestCase):
         self.assertEqual(workout, {
             "schedule_id": 21,
             "workout_id": 52,
+            "workout_uuid": None,
             "name": "Threshold run",
             "workout_type": "running",
+            "coach_recommendation": None,
+            "coach_plan_id": None,
             "adaptive_plan_type_id": 9,
             "duration_seconds": 1800,
             "distance_m": 5100,
@@ -81,6 +88,43 @@ class ScheduledWorkoutsTests(unittest.TestCase):
                 }],
             }],
         })
+        self.assertNotIn("synthetic-private", json.dumps(report))
+
+    def test_coach_recommendations_use_uuid_details_even_without_a_calendar_entry(self):
+        coach = {
+            "scheduleDate": DATE, "workoutUuid": COACH_UUID, "workoutId": None,
+            "fbtAdaptivePlanId": 42, "workoutPhrase": "Run through your threshold intervals",
+        }
+        self.gateway.return_value.json.return_value = {"data": {SUMMARY_FIELD: [
+            coach | {"scheduleDate": "2030-01-04"},
+            coach,
+            {"scheduleDate": DATE, "fbtAdaptivePlanId": 43, "isRestDay": True},
+        ]}}
+        self.request.side_effect = [[{"calendarDate": DATE, "workoutUuid": COACH_UUID}],
+                                    {key: value for key, value in RUN.items() if key != "workoutId"}]
+        report = collect_scheduled_workouts(self.api, DATE)
+        self.gateway.assert_called_once_with("connectapi", "graphql-gateway/graphql", json={
+            "query": f'query{{{SUMMARY_FIELD}(startDate:"{DATE}", endDate:"{DATE}")}}',
+        })
+        self.assertEqual(self.request.call_count, 2)
+        self.request.assert_called_with(f"/workout-service/fbt-adaptive/{COACH_UUID}")
+        workout, rest = report["workouts"]
+        self.assertEqual(report["status"], "ok")
+        self.assertIsNone(workout["workout_id"])
+        self.assertEqual(workout["workout_uuid"], COACH_UUID)
+        self.assertEqual(workout["coach_recommendation"], coach["workoutPhrase"])
+        self.assertEqual(workout["coach_plan_id"], 42)
+        self.assertEqual(workout["intervals"][0]["repeat_count"], 3)
+        self.assertEqual(rest["workout_type"], "rest")
+        self.assertEqual(rest["intervals"], [])
+
+    def test_graphql_error_preserves_calendar_workouts_and_hides_provider_errors(self):
+        self.request.return_value = [SCHEDULED]
+        self.gateway.return_value.json.return_value = {"errors": [{"message": "synthetic-private"}]}
+        report = collect_scheduled_workouts(self.api, DATE)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["error"], "unexpected_response")
+        self.assertEqual([workout["workout_id"] for workout in report["workouts"]], [52])
         self.assertNotIn("synthetic-private", json.dumps(report))
 
     def test_scheduled_detail_fills_omitted_intervals_and_keeps_the_calendar_name(self):
