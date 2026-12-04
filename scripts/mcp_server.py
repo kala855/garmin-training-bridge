@@ -13,8 +13,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anyio
 from mcp.server import Server
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.stdio import stdio_server
 from mcp_types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAnnotations
+from pydantic import ValidationError
 
 from compact_report import build_compact_report
 from daily_report import TIMEZONE, calendar_date, collect_daily
@@ -27,6 +29,7 @@ from smoke_test import (
     GARMIN_ERRORS, SmokeTestError, authenticated_client, garmin_error, invited_token_directory,
     validate_invited_token_store,
 )
+from running_workouts import SendWorkoutRequest, WorkoutInputError, build_running_workout, send_workout
 
 REAUTH_COMMAND = "uv run python scripts/smoke_test.py"
 REAUTH_MESSAGE = f"No usable saved Garmin session. Run {REAUTH_COMMAND} in your terminal, then retry."
@@ -40,6 +43,7 @@ DEMO_FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "gar
 DEMO_DATE = "2026-11-25"
 DEMO_ACTIVITY_ID = 42
 LIVE_SCOPE = "read:training-report"
+WORKOUT_WRITE_SCOPE = "write:workouts"
 TOOL = Tool(
     name="get_daily_training_report",
     description=(
@@ -149,6 +153,19 @@ DEMO_TOOL = TOOL.model_copy(update={
     ),
     "annotations": TOOL.annotations.model_copy(update={"open_world_hint": False}),
 })
+SEND_WORKOUT_TOOL = Tool(
+    name="send_running_workout",
+    description=(
+        "Create a running workout in Garmin Connect and queue it for your paired device. "
+        "Select one device by ID or unique name. To retry queueing a saved workout, supply its workout ID "
+        "and the device selector. A queued workout appears after the device syncs."
+    ),
+    input_schema=SendWorkoutRequest.model_json_schema(),
+    output_schema={"type": "object"},
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
+    ),
+)
 
 
 class ReportError(Exception):
@@ -246,6 +263,23 @@ def get_daily_steps_and_calories(date: str | None = None, *, token_directory: Pa
     return report
 
 
+def send_running_workout(*, token_directory: Path | None = None, **arguments) -> dict:
+    try:
+        request = SendWorkoutRequest.model_validate(arguments)
+        workout = build_running_workout(request) if request.workout_id is None else None
+        api, reauth_message = load_report_session(token_directory)
+        result = send_workout(api, request, workout)
+    except ValidationError as error:
+        message = error.errors(include_url=False, include_context=False, include_input=False)[0]["msg"]
+        raise ReportError(message.removeprefix("Value error, ")) from None
+    except WorkoutInputError as error:
+        raise ReportError(str(error)) from None
+
+    if result.get("error") == "authentication_failed":
+        result["message"] = reauth_message
+    return result
+
+
 class FixtureGarmin:
     """Supply fixture responses to the same report collector used by stdio."""
 
@@ -275,16 +309,27 @@ def tool_error(message: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
 
 
-def create_server(tools, failure_message) -> Server:
+def create_server(tools, failure_message, *, tool_scopes=None) -> Server:
     by_name = {tool.name: (tool, read_report) for tool, read_report in tools}
+    tool_scopes = tool_scopes or {}
+
+    def missing_scope(tool_name):
+        scope = tool_scopes.get(tool_name)
+        if scope is not None:
+            token = get_access_token()
+            if token is None or scope not in token.scopes:
+                return scope
+        return None
 
     async def list_tools(_context, _params) -> ListToolsResult:
-        return ListToolsResult(tools=[tool for tool, _ in tools])
+        return ListToolsResult(tools=[tool for tool, _ in tools if missing_scope(tool.name) is None])
 
     async def call_tool(_context, params) -> CallToolResult:
         entry = by_name.get(params.name)
         if entry is None:
             return tool_error("Unknown tool.")
+        if scope := missing_scope(params.name):
+            return tool_error(f"Auth0 permission {scope} is required for this tool.")
         tool, read_report = entry
         arguments = params.arguments or {}
         properties = tool.input_schema["properties"]
@@ -339,8 +384,6 @@ def create_demo_http_app():
 
 
 def create_live_http_app():
-    from mcp.server.auth.middleware.auth_context import get_access_token
-
     from demo_auth import DemoAuthConfig
 
     config = DemoAuthConfig.from_environment(allow_invited=True)
@@ -363,12 +406,13 @@ def create_live_http_app():
         (HEART_RATE_TOOL, partial(read_http_report, get_intraday_heart_rate)),
         (SCHEDULED_WORKOUTS_TOOL, partial(read_http_report, get_scheduled_workouts)),
         (STEPS_AND_CALORIES_TOOL, partial(read_http_report, get_daily_steps_and_calories)),
+        (SEND_WORKOUT_TOOL, partial(read_http_report, send_running_workout)),
     )
     return create_http_app(tools, scope=LIVE_SCOPE, resource_name="Garmin Connect", failure_message=REPORT_FAILURE,
-                           config=config)
+                           config=config, tool_scopes={SEND_WORKOUT_TOOL.name: WORKOUT_WRITE_SCOPE})
 
 
-def create_http_app(tools, *, scope, resource_name, failure_message, config):
+def create_http_app(tools, *, scope, resource_name, failure_message, config, tool_scopes=None):
     from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
     from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
     from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
@@ -379,9 +423,13 @@ def create_http_app(tools, *, scope, resource_name, failure_message, config):
 
     from demo_auth import MCP_PATH, Auth0TokenVerifier
 
-    meta = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]}
-    http_tools = tuple((tool.model_copy(update={"meta": meta}), read_report) for tool, read_report in tools)
-    server = create_server(http_tools, failure_message)
+    tool_scopes = tool_scopes or {}
+    http_tools = []
+    for tool, handler in tools:
+        scopes = [scope, tool_scopes[tool.name]] if tool.name in tool_scopes else [scope]
+        meta = {"securitySchemes": [{"type": "oauth2", "scopes": scopes}]}
+        http_tools.append((tool.model_copy(update={"meta": meta}), handler))
+    server = create_server(http_tools, failure_message, tool_scopes=tool_scopes)
     manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
     protected_mcp = RequireAuthMiddleware(
         AuthContextMiddleware(StreamableHTTPASGIApp(manager)), [scope],
@@ -392,7 +440,8 @@ def create_http_app(tools, *, scope, resource_name, failure_message, config):
     )
 
     metadata_routes = create_protected_resource_routes(
-        config.resource, [config.issuer], [scope], resource_name=resource_name,
+        config.resource, [config.issuer], list(dict.fromkeys([scope, *tool_scopes.values()])),
+        resource_name=resource_name,
     )
 
     @asynccontextmanager

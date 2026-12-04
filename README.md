@@ -1,8 +1,7 @@
 # garmin-training-bridge
 
-A local, read-only Garmin Connect bridge with an activity smoke test, a daily
-export, and a local MCP tool for activities, sleep, and heart rate variability
-(HRV).
+A Garmin Connect bridge with a local activity smoke test and daily export,
+plus MCP tools for training reports and workout delivery to paired devices.
 The upstream `python-garminconnect` clone is only a reference; this application
 installs its own released dependency from PyPI.
 
@@ -342,9 +341,10 @@ uv run --locked --extra mcp python scripts/mcp_server.py --live-http
 
 The live tools use the signed-in user's saved Garmin session and return
 `data_source: garmin_connect`. OAuth discovery and tool metadata advertise
-`read:training-report`. The endpoint requires an Auth0 RFC 9068 access token
-for the configured resource and an approved user. An approved user's valid
-token without the live scope receives HTTP 403 before the tool opens a session.
+`read:training-report` for reports and `write:workouts` for workout delivery.
+The endpoint requires an Auth0 RFC 9068 access token for the configured resource
+and an approved user. A token without `read:training-report` receives HTTP 403
+before the tool opens a session.
 Live access is owner-only when `GARMIN_LIVE_INVITED_SUBJECTS` is unset or set to
 `[]`. Malformed invite lists prevent live HTTP startup.
 
@@ -451,6 +451,46 @@ subtotal `null` and keeps verified workouts and available daily totals.
 `section_statuses.workouts` reports the lookup status. Unverified activity
 dates and missing calories for matching workouts also leave the subtotal
 `null`.
+
+### Send a running workout to a paired device
+
+In the live Auth0 API's **Permissions** tab, add `write:workouts`. Enable
+**RBAC** for that API and assign `read:training-report` to its approved users.
+Assign `write:workouts` to the users who should send workouts, and grant the
+scope to their ChatGPT client under **Application Access**. Set that client's
+default scopes to `read:training-report write:workouts` and reauthorize the
+connection so the workout tool appears. [Auth0 RBAC for APIs](https://auth0.com/docs/manage-users/access-control/configure-core-rbac/enable-role-based-access-control-for-apis)
+
+Ask Garmin Live Connect to create a named running workout and send it to a
+paired watch, or call `send_running_workout` with these arguments for
+3 × 8 minutes at 5:10–5:20/km.
+
+```json
+{
+  "device_name": "fēnix E",
+  "workout_name": "3 × 8 minutes",
+  "intervals": [
+    {"duration_seconds": 480, "pace_min_seconds_per_km": 310, "pace_max_seconds_per_km": 320, "repeat_count": 3}
+  ]
+}
+```
+
+Select one device by its unique Garmin display or model name, or by
+`device_id`. Each interval takes either `duration_seconds` or `distance_m`.
+Use the two pace bounds together, in faster-to-slower order, and specify
+`repeat_count` to repeat an interval. Garmin supports up to 99 repetitions
+and 50 workout steps, including repeat groups. [Garmin workout limits](https://support.garmin.com/en-US/?faq=wZ52AaLbLG2GC1Lxu2l4k7)
+
+`queued: true` means Garmin Connect accepted the send or already has that
+workout queued for the device. Sync the watch with Garmin Connect and open
+the watch's Workout Library to confirm delivery.
+[fēnix E Workout Library](https://www8.garmin.com/manuals/webhelp/GUID-A315BE5B-E191-4238-9712-D9C368997ADB/EN-US/GUID-3AA7B50B-EBE5-4A29-A15A-316849BA9BDB.html)
+
+If the response reports `push_unconfirmed`, use the returned `workout_id`
+and `device_id` to retry queueing. For example, call `send_running_workout`
+with `{"workout_id":52,"device_id":67}`. If the response reports
+`upload_unconfirmed`, check your Garmin Connect workout library for the
+named workout before creating it again.
 
 ### One-friend pilot
 

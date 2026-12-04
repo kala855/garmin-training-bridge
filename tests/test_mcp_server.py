@@ -38,6 +38,9 @@ SCHEDULED_WORKOUTS = "get_scheduled_workouts"
 STEPS_AND_CALORIES = "get_daily_steps_and_calories"
 HEART_RATE_TIME = "2026-11-25T10:00:00Z"
 HEART_RATE_MS = int(datetime.fromisoformat(HEART_RATE_TIME).timestamp() * 1000)
+WRITER_SCOPES = "read:training-report write:workouts"
+SEND_WORKOUT = "send_running_workout"
+WORKOUT_ARGS = {"device_name": "fēnix E", "workout_name": "Synthetic run", "intervals": [{"duration_seconds": 480}]}
 RESOURCE_ORIGIN = "https://garmin-demo.example.test"
 RESOURCE = RESOURCE_ORIGIN + "/mcp"
 ISSUER = "https://tenant.example.test/"
@@ -84,8 +87,8 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
         return BytesIO(self.jwks)
 
     @asynccontextmanager
-    async def live_client(self, app, subject):
-        headers = {"Authorization": f"Bearer {self.signed_token(sub=subject, scope=LIVE_SCOPE)}"}
+    async def live_client(self, app, subject, *, scopes=LIVE_SCOPE, **claims):
+        headers = {"Authorization": f"Bearer {self.signed_token(sub=subject, scope=scopes, **claims)}"}
         async with (
             httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(app), base_url=RESOURCE_ORIGIN, headers=headers,
@@ -247,6 +250,7 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
                 discovery = await http.get(METADATA_PATH)
                 self.assertEqual(discovery.status_code, 200)
                 metadata = discovery.json()
+                self.assertEqual(metadata["scopes_supported"].pop(), "write:workouts")
                 self.assertEqual(metadata["authorization_servers"], [ISSUER])
                 self.assertEqual(metadata["resource"], RESOURCE)
                 self.assertEqual(metadata["scopes_supported"], [LIVE_SCOPE])
@@ -504,6 +508,96 @@ class DemoHTTPTests(unittest.IsolatedAsyncioTestCase):
             "workouts": {"status": "failed", "error": "authentication_failed"},
         })
         self.assertNotIn("synthetic-private", result.model_dump_json())
+
+    async def test_workout_requires_the_signed_write_scope_and_valid_input_before_session_restore(self):
+        with patch.dict(os.environ, PILOT_ENV):
+            app = mcp_server.create_live_http_app()
+        with (
+            patch("urllib.request.OpenerDirector.open", side_effect=self.serve_jwks),
+            patch.object(mcp_server, "authenticated_client") as authenticate,
+        ):
+            async with app.router.lifespan_context(app):
+                async with self.live_client(app, OWNER, permissions=["write:workouts"]) as client:
+                    listed = await client.list_tools()
+                    self.assertNotIn(SEND_WORKOUT, [tool.name for tool in listed.tools])
+                    denied = await client.call_tool(SEND_WORKOUT, WORKOUT_ARGS)
+                    self.assertTrue(denied.is_error)
+                    self.assertIn("permission write:workouts is required", denied.content[0].text)
+                async with self.live_client(app, INVITED, scopes=WRITER_SCOPES) as client:
+                    listed = await client.list_tools()
+                    tool = next(tool for tool in listed.tools if tool.name == SEND_WORKOUT)
+                    self.assertFalse(tool.annotations.read_only_hint)
+                    self.assertFalse(tool.annotations.idempotent_hint)
+                    self.assertEqual(tool.meta["securitySchemes"], [{"type": "oauth2", "scopes": WRITER_SCOPES.split()}])
+                    bad_interval = await client.call_tool(SEND_WORKOUT, WORKOUT_ARGS | {
+                        "intervals": [{"duration_seconds": -1, "distance_m": 800}],
+                    })
+                    bad_account = await client.call_tool(SEND_WORKOUT, WORKOUT_ARGS | {"account": OWNER})
+                    self.assertTrue(bad_interval.is_error)
+                    self.assertTrue(bad_account.is_error)
+                    self.assertNotIn(OWNER, bad_account.model_dump_json())
+            authenticate.assert_not_called()
+
+    async def test_concurrent_workout_writes_use_the_signed_in_users_paired_devices(self):
+        owner_token, invited_token = "synthetic-private-owner-session", "synthetic-private-invited-session"
+        ids = {owner_token: (65, 101), invited_token: (79, 202)}
+        both_uploading = Barrier(2, timeout=3)
+
+        def get_devices(api):
+            device_id, _ = ids[api.client.di_token]
+            return [{"displayName": "fēnix E", "deviceId": device_id}]
+
+        def upload(api, workout):
+            both_uploading.wait()
+            self.assertEqual(workout.workoutName, WORKOUT_ARGS["workout_name"])
+            return {"workoutId": ids[api.client.di_token][1]}
+
+        def push(api, workout_id, device_id):
+            self.assertEqual((device_id, workout_id), ids[api.client.di_token])
+            return [{"deviceId": device_id, "metaDataId": workout_id, "messageType": "workouts", "messageId": 10}]
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, PILOT_ENV | {"GARMIN_BRIDGE_DATA_DIR": directory}),
+            patch("urllib.request.OpenerDirector.open", side_effect=self.serve_jwks),
+            patch.object(smoke_test.Garmin, "_load_profile_and_settings"),
+            patch.object(smoke_test.Garmin, "get_devices", get_devices),
+            patch.object(smoke_test.Garmin, "upload_running_workout", upload),
+            patch.object(smoke_test.Garmin, "push_workout_to_device", push),
+        ):
+            base = Path(directory)
+            owner_directory = base / "garmin"
+            users_directory = base / "garmin-users"
+            invited_directory = users_directory / sha256(INVITED.encode("utf-8")).hexdigest()
+            for session_directory in (owner_directory, users_directory, invited_directory):
+                session_directory.mkdir(mode=0o700)
+            write_session(owner_directory / "garmin_tokens.json", owner_token)
+            write_session(invited_directory / "garmin_tokens.json", invited_token)
+
+            with patch.object(smoke_test, "TOKEN_DIRECTORY", owner_directory):
+                app = mcp_server.create_live_http_app()
+                async with (
+                    app.router.lifespan_context(app),
+                    self.live_client(app, OWNER, scopes=WRITER_SCOPES) as owner,
+                    self.live_client(app, INVITED, scopes=WRITER_SCOPES) as invited,
+                ):
+                    cross_device = await invited.call_tool(SEND_WORKOUT, WORKOUT_ARGS | {
+                        "device_id": 65, "device_name": None,
+                    })
+                    self.assertTrue(cross_device.is_error)
+                    self.assertIn("No paired device", cross_device.content[0].text)
+                    owner_result, invited_result = await asyncio.gather(
+                        owner.call_tool(SEND_WORKOUT, WORKOUT_ARGS), invited.call_tool(SEND_WORKOUT, WORKOUT_ARGS),
+                    )
+
+        for result, token in ((owner_result, owner_token), (invited_result, invited_token)):
+            self.assertFalse(result.is_error, result.content)
+            device_id, workout_id = ids[token]
+            self.assertEqual(result.structured_content, {
+                "status": "queued", "queued": True, "device_id": device_id, "workout_id": workout_id,
+                "data_source": "garmin_connect",
+            })
+            self.assertNotIn("synthetic-private", result.model_dump_json())
 
     async def test_live_tools_share_one_session_lock(self):
         loop = asyncio.get_running_loop()
